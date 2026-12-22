@@ -83,19 +83,40 @@ pub(crate) fn set_enabled(enabled: bool, run_as_admin: bool) -> Result<(), Strin
 /// (e.g. from `Run` to the scheduled task once the app runs elevated),
 /// keeping the executable it starts. Does nothing when starting at sign-in
 /// is off. Called at launch and when "Run as administrator" changes.
+///
+/// The installed copy also takes over an entry that starts another one (a
+/// portable exe from before there was an installer): otherwise the old
+/// version would keep starting at sign-in.
 pub(crate) fn reconcile(run_as_admin: bool) -> Result<(), String> {
     if !is_enabled() {
         return Ok(());
     }
     let exe = env::current_exe()
         .map_err(|error| format!("unable to find this program's path: {error}"))?;
+    let current = registered();
     let wanted = Wanted {
         start: true,
         admin: run_as_admin,
         elevated: is_elevated(),
-        refresh: false,
+        refresh: is_installed() && starts_another(&current, &exe),
     };
-    apply(&plan(&registered(), wanted, &exe))
+    apply(&plan(&current, wanted, &exe))
+}
+
+/// True when this copy was put in place by the installer, which leaves its
+/// uninstaller next to the executable.
+pub(crate) fn is_installed() -> bool {
+    env::current_exe().is_ok_and(|exe| exe.with_file_name("uninstall.exe").is_file())
+}
+
+/// True when a registered entry is known to start an executable other than
+/// `exe`. A task this process may not read does not count.
+fn starts_another(current: &Registered, exe: &Path) -> bool {
+    let exe = exe.to_string_lossy().to_lowercase();
+    [current.run.as_ref(), current.task.iter().flatten().next()]
+        .into_iter()
+        .flatten()
+        .any(|path| path.to_string_lossy().to_lowercase() != exe)
 }
 
 /// What is registered now, with the executable each entry starts.
@@ -125,8 +146,9 @@ struct Wanted {
     admin: bool,
     /// This process is elevated, so it may register the task.
     elevated: bool,
-    /// The user (re)turned the option on: point the entry at the running
-    /// executable, rather than only moving an existing one.
+    /// Point the entry at the running executable, rather than only moving an
+    /// existing one: the user (re)turned the option on, or this installed
+    /// copy takes over from another.
     refresh: bool,
 }
 
@@ -661,6 +683,26 @@ mod tests {
             plan(&both, wanted(true, true, false, true), exe()),
             [Step::DeleteRun]
         );
+    }
+
+    #[test]
+    fn an_entry_for_another_copy_is_recognised() {
+        let installed = Path::new(r"C:\Program Files\Window Switcher\Window Switcher.exe");
+        let entry = |run: Option<&str>, task: Option<Option<&str>>| Registered {
+            run: run.map(PathBuf::from),
+            task: task.map(|path| path.map(PathBuf::from)),
+        };
+        assert!(starts_another(&entry(Some(EXE), None), installed));
+        assert!(starts_another(&entry(None, Some(Some(EXE))), installed));
+        assert!(!starts_another(
+            &entry(
+                Some(r"c:\program files\window switcher\window switcher.exe"),
+                None
+            ),
+            installed
+        ));
+        assert!(!starts_another(&entry(None, Some(None)), installed));
+        assert!(!starts_another(&Registered::default(), installed));
     }
 
     #[test]

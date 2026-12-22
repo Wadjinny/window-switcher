@@ -1,25 +1,26 @@
-//! Updates from GitHub Releases, for the portable exe.
+//! Updates from GitHub Releases.
 //!
 //! Checks the latest release shortly after startup and every 6 hours (unless
 //! turned off in Settings), or when asked. A newer one is announced once per
 //! version with a Windows notification, an "Update to …" tray item and the
 //! Settings window's Updates section.
 //!
-//! Installing downloads the release's exe and its `.sha256` (both published
-//! by the release workflow), checks the digest, then swaps the files: the
-//! running exe is renamed to `<exe>.old` (Windows allows renaming a running
-//! program, not deleting it), the new one takes its path, and it is started
-//! with `--replaces <pid>` while this instance exits, the same hand-over
-//! "Run as administrator" uses. The next start deletes the `.old` file. The
-//! path stays the same, so shortcuts and the startup entry keep working.
+//! The app is installed for the whole PC, in Program Files, which only an
+//! administrator may change. So installing downloads the release's installer
+//! and its `.sha256` (both published by the release workflow), checks the
+//! digest, starts the installer elevated (through the UAC prompt, unless the
+//! app is elevated already) and exits. The installer replaces the files in
+//! the same folder and starts the new version, not elevated.
 
 mod http;
 mod toast;
 
 use std::{
-    env, fs,
+    env,
+    fs::{self, File, OpenOptions},
+    io::Read,
+    os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    process::Command,
     sync::{
         atomic::{AtomicBool, Ordering},
         Mutex,
@@ -33,10 +34,15 @@ use tauri::{AppHandle, Emitter};
 use windows::{
     core::{w, PCWSTR},
     Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
-    Win32::{System::Threading::GetCurrentProcessId, UI::Shell::ShellExecuteW},
+    Win32::{Storage::FileSystem::FILE_SHARE_READ, UI::Shell::ShellExecuteW},
 };
 
-use crate::{elevation::relaunch_parameters, show_error_message, tray::refresh_tray_menu};
+use crate::{
+    elevation::{run_elevated, RelaunchError, OPEN_SETTINGS_FLAG},
+    show_error_message,
+    startup::is_installed,
+    tray::refresh_tray_menu,
+};
 
 const LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/Wadjinny/window-switcher/releases/latest";
@@ -73,13 +79,13 @@ struct Release {
     /// `0.3.1`, for display.
     name: String,
     page: String,
-    exe_url: String,
+    setup_url: String,
     sha256_url: String,
 }
 
 /// Reads the GitHub API's release JSON. The release must carry the assets
-/// the release workflow publishes: `Window-Switcher-<tag>-x64.exe` and its
-/// `.sha256`.
+/// the release workflow publishes: `Window-Switcher-<tag>-x64-setup.exe` and
+/// its `.sha256`.
 fn parse_release(json: &serde_json::Value) -> Result<Release, String> {
     let tag = json["tag_name"].as_str().ok_or("the release has no tag")?;
     let version = parse_version(tag).ok_or_else(|| format!("unexpected release tag {tag:?}"))?;
@@ -88,8 +94,8 @@ fn parse_release(json: &serde_json::Value) -> Result<Release, String> {
         .filter(|page| page.starts_with(RELEASES_PAGE_PREFIX))
         .unwrap_or("https://github.com/Wadjinny/window-switcher/releases/latest")
         .to_string();
-    let exe_name = format!("Window-Switcher-{tag}-x64.exe");
-    let sha256_name = format!("{exe_name}.sha256");
+    let setup_name = format!("Window-Switcher-{tag}-x64-setup.exe");
+    let sha256_name = format!("{setup_name}.sha256");
     let asset = |name: &str| {
         json["assets"]
             .as_array()
@@ -105,7 +111,7 @@ fn parse_release(json: &serde_json::Value) -> Result<Release, String> {
         version,
         name: format!("{}.{}.{}", version.0, version.1, version.2),
         page,
-        exe_url: asset(&exe_name)?,
+        setup_url: asset(&setup_name)?,
         sha256_url: asset(&sha256_name)?,
     })
 }
@@ -212,14 +218,16 @@ fn unix_now() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
-/// Starts the automatic checks, and deletes what a previous update left.
+/// Starts the automatic checks, and deletes the installer of a previous update.
 pub(crate) fn start(app: &AppHandle) {
-    remove_leftovers();
     let app = app.clone();
     let spawned = thread::Builder::new()
         .name("switcher-updates".into())
         .spawn(move || {
             thread::sleep(FIRST_CHECK_DELAY);
+            // Not sooner: the installer that started this version may still
+            // have been running.
+            remove_downloaded_installer();
             loop {
                 if AUTO_CHECK.load(Ordering::SeqCst) {
                     check(&app, false);
@@ -300,7 +308,7 @@ pub(crate) fn check(app: &AppHandle, manual: bool) {
     }
 }
 
-/// Installs the available update on a worker thread, then restarts. On
+/// Installs the available update from a worker thread, then restarts. On
 /// failure the Settings window shows why; started from the tray or a
 /// notification, a message box does.
 pub(crate) fn install_in_background(app: &AppHandle, from_settings: bool) {
@@ -342,70 +350,80 @@ fn install(app: &AppHandle, reopen_settings: bool) -> Result<(), String> {
             version: release.name.clone(),
         },
     );
-    log::info!("downloading {}", release.exe_url);
+    log::info!("downloading {}", release.setup_url);
     let expected = http::get(&release.sha256_url, None)
         .ok()
         .and_then(|body| parse_sha256_file(&String::from_utf8_lossy(&body)))
         .ok_or("the release's checksum could not be read")?;
-    let exe = http::get(&release.exe_url, None)?;
-    if http::sha256(&exe)? != expected {
-        return Err("the download does not match the release's checksum".into());
-    }
+    let setup = http::get(&release.setup_url, None)?;
+    let path = installer_path();
+    fs::write(&path, &setup)
+        .map_err(|error| format!("unable to save {}: {error}", path.display()))?;
+    // Held until this process exits, so what was checked is what runs.
+    let _verified = open_verified(&path, expected)?;
 
-    let current = env::current_exe().map_err(|error| error.to_string())?;
-    let (staged, old) = side_files(&current);
-    fs::write(&staged, &exe)
-        .map_err(|error| format!("unable to save {}: {error}", staged.display()))?;
-    let _ = fs::remove_file(&old);
-    if let Err(error) = fs::rename(&current, &old) {
-        let _ = fs::remove_file(&staged);
-        return Err(format!("unable to move {}: {error}", current.display()));
-    }
-    if let Err(error) = fs::rename(&staged, &current) {
-        let _ = fs::rename(&old, &current);
-        let _ = fs::remove_file(&staged);
-        return Err(format!("unable to replace {}: {error}", current.display()));
-    }
-
-    // SAFETY: trivially safe.
-    let pid = unsafe { GetCurrentProcessId() };
-    let arguments = relaunch_parameters(pid, reopen_settings);
-    let started = Command::new(&current)
-        .args(arguments.split(' '))
-        .current_dir(current.parent().unwrap_or(Path::new(".")))
-        .spawn();
-    if let Err(error) = started {
-        // Put the running version back, so the next start is not a surprise.
-        let _ = fs::remove_file(&current);
-        let _ = fs::rename(&old, &current);
-        return Err(format!("unable to start the new version: {error}"));
-    }
-    log::info!("updated to {}; restarting", release.name);
-    // The new instance waits for this one to exit (see `--replaces`).
+    run_elevated(
+        &path,
+        &installer_parameters(is_installed(), reopen_settings),
+        None,
+    )
+    .map_err(|error| match error {
+        RelaunchError::Cancelled => {
+            "Windows did not grant the administrator rights the installer needs".to_string()
+        }
+        RelaunchError::Failed(reason) => format!("unable to start the installer: {reason}"),
+    })?;
+    log::info!("installing {}; this instance exits", release.name);
     app.exit(0);
     Ok(())
 }
 
-/// Where the download is saved before the swap, and where the replaced exe
-/// goes: next to the exe, so the renames never cross volumes.
-fn side_files(exe: &Path) -> (PathBuf, PathBuf) {
-    let name = exe.file_name().unwrap_or_default().to_string_lossy();
-    (
-        exe.with_file_name(format!("{name}.new")),
-        exe.with_file_name(format!("{name}.old")),
-    )
+/// Opens the downloaded installer so that nothing can change or replace it
+/// while the handle is open, then checks its digest. It is about to run with
+/// administrator rights from a folder any of the user's programs can write.
+fn open_verified(path: &Path, expected: [u8; 32]) -> Result<File, String> {
+    let read = || -> std::io::Result<(File, Vec<u8>)> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(path)?;
+        let mut contents = Vec::new();
+        file.read_to_end(&mut contents)?;
+        Ok((file, contents))
+    };
+    let (file, contents) =
+        read().map_err(|error| format!("unable to read {}: {error}", path.display()))?;
+    if http::sha256(&contents)? != expected {
+        return Err("the download does not match the release's checksum".into());
+    }
+    Ok(file)
 }
 
-/// Deletes the exe the last update replaced, and any unfinished download.
-fn remove_leftovers() {
-    let Ok(exe) = env::current_exe() else { return };
-    let (staged, old) = side_files(&exe);
-    for leftover in [old, staged] {
-        if leftover.exists() {
-            match fs::remove_file(&leftover) {
-                Ok(()) => log::info!("removed {}", leftover.display()),
-                Err(error) => log::warn!("unable to remove {}: {error}", leftover.display()),
-            }
+/// The options of Tauri's NSIS installer: `/P` shows progress only, `/R`
+/// starts the app when done, with what follows `/ARGS`. `/UPDATE` leaves the
+/// shortcuts alone, so it is only for a copy that was installed.
+fn installer_parameters(installed: bool, reopen_settings: bool) -> String {
+    let mut parameters = String::from("/P /R");
+    if installed {
+        parameters.push_str(" /UPDATE");
+    }
+    if reopen_settings {
+        parameters.push_str(" /ARGS ");
+        parameters.push_str(OPEN_SETTINGS_FLAG);
+    }
+    parameters
+}
+
+fn installer_path() -> PathBuf {
+    env::temp_dir().join("Window-Switcher-update-setup.exe")
+}
+
+fn remove_downloaded_installer() {
+    let path = installer_path();
+    if path.exists() {
+        match fs::remove_file(&path) {
+            Ok(()) => log::info!("removed {}", path.display()),
+            Err(error) => log::warn!("unable to remove {}: {error}", path.display()),
         }
     }
 }
@@ -460,27 +478,29 @@ mod tests {
     }
 
     #[test]
-    fn a_release_needs_its_exe_and_checksum() {
+    fn a_release_needs_its_installer_and_checksum() {
         let release = parse_release(&release_json(
             "v0.4.0",
             &[
-                "Window-Switcher-v0.4.0-x64.exe",
-                "Window-Switcher-v0.4.0-x64.exe.sha256",
+                "Window-Switcher-v0.4.0-x64-setup.exe",
+                "Window-Switcher-v0.4.0-x64-setup.exe.sha256",
             ],
         ))
         .unwrap();
         assert_eq!(release.version, (0, 4, 0));
         assert_eq!(release.name, "0.4.0");
         assert_eq!(
-            release.exe_url,
-            "https://github.com/dl/Window-Switcher-v0.4.0-x64.exe"
+            release.setup_url,
+            "https://github.com/dl/Window-Switcher-v0.4.0-x64-setup.exe"
         );
         assert!(release.sha256_url.ends_with(".exe.sha256"));
         assert!(release.page.ends_with("/tag/v0.4.0"));
 
-        assert!(
-            parse_release(&release_json("v0.4.0", &["Window-Switcher-v0.4.0-x64.exe"])).is_err()
-        );
+        assert!(parse_release(&release_json(
+            "v0.4.0",
+            &["Window-Switcher-v0.4.0-x64-setup.exe"]
+        ))
+        .is_err());
         assert!(parse_release(&release_json("nightly", &[])).is_err());
     }
 
@@ -488,7 +508,7 @@ mod tests {
     fn checksum_files_parse() {
         let hex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
         let digest =
-            parse_sha256_file(&format!("{hex}  Window-Switcher-v0.4.0-x64.exe\r\n")).unwrap();
+            parse_sha256_file(&format!("{hex}  Window-Switcher-v0.4.0-x64-setup.exe\r\n")).unwrap();
         assert_eq!(digest, http::sha256(b"abc").unwrap());
         assert_eq!(parse_sha256_file("abc  file"), None);
         assert_eq!(parse_sha256_file(""), None);
@@ -496,9 +516,24 @@ mod tests {
     }
 
     #[test]
-    fn side_files_sit_next_to_the_exe() {
-        let (staged, old) = side_files(Path::new(r"C:\Apps\Window Switcher.exe"));
-        assert_eq!(staged, Path::new(r"C:\Apps\Window Switcher.exe.new"));
-        assert_eq!(old, Path::new(r"C:\Apps\Window Switcher.exe.old"));
+    fn only_an_installed_copy_is_updated_in_place() {
+        assert_eq!(installer_parameters(true, false), "/P /R /UPDATE");
+        assert_eq!(
+            installer_parameters(true, true),
+            "/P /R /UPDATE /ARGS --open-settings"
+        );
+        assert_eq!(installer_parameters(false, false), "/P /R");
+    }
+
+    #[test]
+    fn a_verified_installer_cannot_be_changed_while_held() {
+        let path = env::temp_dir().join(format!("window-switcher-test-{}", std::process::id()));
+        fs::write(&path, b"abc").unwrap();
+        assert!(open_verified(&path, [0; 32]).is_err());
+        let held = open_verified(&path, http::sha256(b"abc").unwrap()).unwrap();
+        assert!(fs::write(&path, b"other").is_err());
+        assert!(fs::remove_file(&path).is_err());
+        drop(held);
+        fs::remove_file(&path).unwrap();
     }
 }

@@ -1,6 +1,6 @@
-# Installs the portable release build to a stable per-user location so that
-# shortcuts, the tray icon, and the config directory stay consistent between
-# builds. Does not create shortcuts or startup entries.
+# Runs the installer from the last release build. It installs for the whole
+# PC, so Windows asks for administrator rights; Window Switcher is closed
+# first and started again afterwards.
 
 $ErrorActionPreference = "Stop"
 
@@ -10,24 +10,24 @@ function Fail([string]$Message) {
 }
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$source = Join-Path $repoRoot "src-tauri\target\release\window-switcher.exe"
-$installDir = Join-Path $env:LOCALAPPDATA "Programs\Window Switcher"
-$target = Join-Path $installDir "Window Switcher.exe"
+$bundleDir = Join-Path $repoRoot "src-tauri\target\release\bundle\nsis"
+$version = (Get-Content -Raw -LiteralPath (Join-Path $repoRoot "src-tauri\tauri.conf.json") | ConvertFrom-Json).version
+$setup = Join-Path $bundleDir "Window Switcher_${version}_x64-setup.exe"
 
-if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
-  Fail "Release build not found: `"$source`". Run `"npm run release`" (or `"npm run tauri build`") first."
+if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) {
+  Fail "Installer not found: `"$setup`". Run `"npm run release`" first."
 }
-
-Get-Process -Name "window-switcher", "Window Switcher" -ErrorAction SilentlyContinue |
-  Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 300
-
-New-Item -ItemType Directory -Path $installDir -Force | Out-Null
 
 try {
-  Copy-Item -LiteralPath $source -Destination $target -Force
+  # /P: progress only, no questions. /R: start the app when done.
+  # Not -Wait: that would also wait for the app the installer starts.
+  $process = Start-Process -FilePath $setup -ArgumentList "/P", "/R" -Verb RunAs -PassThru
+  $process.WaitForExit()
 } catch {
-  Fail "Could not copy `"$source`" to `"$target`". Make sure Window Switcher is not running. $($_.Exception.Message)"
+  Fail "The installer did not start. $($_.Exception.Message)"
+}
+if ($process.ExitCode -ne 0) {
+  Fail "The installer failed (exit code $($process.ExitCode))."
 }
 
-Write-Output "Installed: $target"
+Write-Output "Installed Window Switcher $version."

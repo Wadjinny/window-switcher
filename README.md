@@ -63,36 +63,38 @@ Building a Tauri Windows application requires the **Desktop development with C++
 
 Run the app elevated if you also need to enumerate and activate elevated windows such as Task Manager.
 
-## Release build (portable)
+## Install
 
-```powershell
-npm run tauri build   # or: npm run release
-```
+Download `Window-Switcher-<version>-x64-setup.exe` from the latest [GitHub release](../../releases) and run it; the `.sha256` file next to it lets you verify the download.
 
-The executable is written to `src-tauri\target\release\window-switcher.exe`. It is a single portable file (bundling is disabled), so it can be copied anywhere and run directly.
+It installs for every user of the PC, so Windows asks for administrator rights. Window Switcher goes to `C:\Program Files\Window Switcher` (you can pick another folder), with a Start menu entry and an optional desktop shortcut. A running copy is closed first. Settings are kept per user (see [Configuration](#configuration)).
 
-To keep a stable copy that does not change when you rebuild:
-
-```powershell
-npm run install:local
-```
-
-That stops any running `Window Switcher` process, copies the release exe to `%LOCALAPPDATA%\Programs\Window Switcher\Window Switcher.exe`, and prints the resulting path. It does not create shortcuts or startup entries; turn on **Start with Windows** in Settings from the installed copy for that (see [Start with Windows](#start-with-windows)).
+- **Update**: from the notification, the tray menu or Settings. The app downloads the new installer, checks it against the release's checksum and runs it; Windows asks for administrator rights, then the new version starts by itself.
+- **Uninstall**: from Windows' **Settings > Apps > Installed apps**. This also removes the **Start with Windows** entry of the user who uninstalls; `%APPDATA%\Window Switcher` is left in place.
+- **Unattended**: `/S` installs silently and `/P` shows only a progress bar; add `/R` to start the app afterwards.
 
 Notes:
 
-- The exe is **unsigned**, so Windows SmartScreen may warn on first launch ("Windows protected your PC" → *More info* → *Run anyway*).
-- It requires the **WebView2 runtime**, which is present by default on Windows 11. On older Windows 10 machines you may need to install the Evergreen runtime.
-- `npm run install:local` fails with a clear message if the release build is missing; run the build first.
+- The installer is **unsigned**, so Windows SmartScreen may warn ("Windows protected your PC" → *More info* → *Run anyway*).
+- The app needs the **WebView2 runtime**, present by default on Windows 11. The installer downloads it if it is missing.
 
-## Download
+### Coming from the portable exe (0.5.0 and earlier)
 
-Pre-built portable executables are attached to each [GitHub release](../../releases). Download `Window-Switcher-<version>-x64.exe` and run it; the `.sha256` file next to it lets you verify the download.
+Those versions cannot update themselves to an installed one: run the installer once. It closes the portable copy, your settings carry over, and **Start with Windows** moves to the installed copy the first time that runs. You can then delete the old exe.
+
+## Release build
+
+```powershell
+npm run release         # or: npm run tauri build
+npm run install:local   # runs the installer just built
+```
+
+The installer is written to `src-tauri\target\release\bundle\nsis\`. For just the executable, run `npm run tauri build -- --no-bundle`.
 
 ## CI and releases
 
 - **CI** (`.github/workflows/ci.yml`) runs on every push and pull request: type check, Vitest, `cargo clippy` and `cargo test` on Windows.
-- **Release** (`.github/workflows/release.yml`) runs when a `v*` tag is pushed, or manually from the Actions tab. It runs the tests, builds the portable exe and publishes a GitHub release with the exe and its SHA-256.
+- **Release** (`.github/workflows/release.yml`) runs when a `v*` tag is pushed, or manually from the Actions tab. It runs the tests, builds the installer and publishes a GitHub release with it and its SHA-256.
 
 To cut a release:
 
@@ -141,7 +143,7 @@ pointing at the quoted path of the exe that is running, so it starts when you si
 
 With **Run as administrator** also on, a `Run` entry is not enough: Windows starts those without administrator rights. Window Switcher then uses a scheduled task instead, also named `Window Switcher` (in the root of Task Scheduler), that starts the exe at your sign-in with **Run with highest privileges**, so it starts elevated without a UAC prompt. It removes the `Run` value when it creates the task, and the other way round when you turn **Run as administrator** off; only one of the two exists at a time. Creating or removing that task needs administrator rights, so the switch happens in the elevated copy: until then the `Run` value stays, and at sign-in it starts the app normally, which then asks for elevation and swaps the `Run` value for the task. Disabling the task in Task Scheduler shows **Start with Windows** as off.
 
-Because the entry points at the running exe, turn it on from the copy you keep (for example the one `npm run install:local` installs), not from a build under `target\`. If you move the exe, untick and tick the box again to update the path.
+Because the entry points at the running exe, turn it on from the installed copy, not from a build under `target\`. The installed copy also takes over an entry left by a portable one.
 
 ## Run as administrator
 
@@ -152,8 +154,6 @@ Windows does not let a program without administrator rights look into, activate 
 - Unticking it takes effect at the next start; until then the app stays elevated. Settings shows whether the running copy is elevated.
 
 This is meant for accounts that are administrators. On a standard account, the UAC prompt asks for an administrator's password and the elevated copy would run as that other account, with its own settings.
-
-While Window Switcher runs elevated, `npm run install:local` cannot stop it from a normal terminal; quit it from the tray first (or run the script from an elevated terminal).
 
 ## License
 

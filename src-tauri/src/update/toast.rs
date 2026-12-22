@@ -1,7 +1,7 @@
 //! The "new version available" Windows notification.
 //!
-//! A portable exe has no Start menu shortcut to name it in notifications, so
-//! the app registers its AppUserModelID under
+//! So that notifications carry its name and icon even when it runs without
+//! being installed (and has no Start menu shortcut), the app registers its AppUserModelID under
 //! `HKCU\Software\Classes\AppUserModelId` (a display name and an icon), the
 //! way unpackaged apps do. Clicking the notification is handled in-process
 //! through its `Activated` event, while the app runs.

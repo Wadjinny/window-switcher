@@ -9,7 +9,7 @@
 //! instance that launched it to exit before starting, so the single-instance
 //! guard (a named mutex held by the running copy) lets it through.
 
-use std::{env, ffi::OsString, os::windows::ffi::OsStrExt, sync::OnceLock};
+use std::{env, ffi::OsString, os::windows::ffi::OsStrExt, path::Path, sync::OnceLock};
 
 use windows::{
     core::{HRESULT, PCWSTR, PWSTR},
@@ -38,9 +38,9 @@ use windows::{
 
 /// Given to the elevated copy: the process id of the instance it replaces.
 const REPLACES_FLAG: &str = "--replaces";
-/// Given to the elevated copy when the switch was made from Settings, so the
-/// new instance opens Settings again where the user left it.
-const OPEN_SETTINGS_FLAG: &str = "--open-settings";
+/// Given to the new copy when a restart (for elevation or an update) was made
+/// from Settings, so it opens Settings again where the user left it.
+pub(crate) const OPEN_SETTINGS_FLAG: &str = "--open-settings";
 /// How long the elevated copy waits for the old instance to exit.
 const REPLACE_WAIT_MS: u32 = 10_000;
 
@@ -71,8 +71,8 @@ impl LaunchArgs {
     }
 }
 
-/// The arguments given to the elevated copy (and to a freshly updated one).
-pub(crate) fn relaunch_parameters(pid: u32, open_settings: bool) -> String {
+/// The arguments given to the elevated copy.
+fn relaunch_parameters(pid: u32, open_settings: bool) -> String {
     let mut parameters = format!("{REPLACES_FLAG} {pid}");
     if open_settings {
         parameters.push(' ');
@@ -184,9 +184,23 @@ pub(crate) fn relaunch_elevated(
     let exe = env::current_exe().map_err(|error| RelaunchError::Failed(error.to_string()))?;
     // SAFETY: trivially safe.
     let pid = unsafe { GetCurrentProcessId() };
-    let file = wide(exe.as_os_str());
-    let parameters = wide(relaunch_parameters(pid, open_settings).as_ref());
-    let directory = exe.parent().map(|directory| wide(directory.as_os_str()));
+    run_elevated(&exe, &relaunch_parameters(pid, open_settings), owner)?;
+    log::info!("started an elevated copy; this instance exits");
+    Ok(())
+}
+
+/// Starts `program` with administrator rights and returns once it is running.
+/// Windows shows the UAC prompt unless this process is elevated already.
+pub(crate) fn run_elevated(
+    program: &Path,
+    parameters: &str,
+    owner: Option<HWND>,
+) -> Result<(), RelaunchError> {
+    let file = wide(program.as_os_str());
+    let parameters = wide(parameters.as_ref());
+    let directory = program
+        .parent()
+        .map(|directory| wide(directory.as_os_str()));
     let verb = wide("runas".as_ref());
 
     let mut info = SHELLEXECUTEINFOW {
@@ -218,15 +232,14 @@ pub(crate) fn relaunch_elevated(
                 // SAFETY: SEE_MASK_NOCLOSEPROCESS hands the handle to us.
                 let _ = unsafe { CloseHandle(info.hProcess) };
             }
-            log::info!("started an elevated copy; this instance exits");
             Ok(())
         }
         Err(error) if error.code() == ERROR_CANCELLED.to_hresult() => {
-            log::warn!("the UAC prompt was declined; still running without administrator rights");
+            log::warn!("the UAC prompt was declined");
             Err(RelaunchError::Cancelled)
         }
         Err(error) => {
-            log::error!("unable to restart as administrator: {error}");
+            log::error!("unable to start {} elevated: {error}", program.display());
             Err(RelaunchError::Failed(error.message()))
         }
     }

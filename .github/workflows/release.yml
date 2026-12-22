@@ -38,17 +38,20 @@ jobs:
         working-directory: src-tauri
         run: cargo test
 
-      - name: Build portable exe
+      - name: Build installer
         run: npm run tauri build
 
       - name: Package
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist-release | Out-Null
-          $exe = "dist-release/Window-Switcher-$env:TAG-x64.exe"
-          Copy-Item src-tauri/target/release/window-switcher.exe $exe
-          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
-          "$hash  $(Split-Path $exe -Leaf)" | Out-File -Encoding ascii "$exe.sha256"
+          # The app's updater looks for exactly these two names.
+          $setup = "dist-release/Window-Switcher-$env:TAG-x64-setup.exe"
+          $built = @(Get-ChildItem src-tauri/target/release/bundle/nsis/*-setup.exe)
+          if ($built.Count -ne 1) { throw "expected one installer, found $($built.Count)" }
+          Copy-Item $built[0].FullName $setup
+          $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
+          "$hash  $(Split-Path $setup -Leaf)" | Out-File -Encoding ascii "$setup.sha256"
 
       - name: Create GitHub release
         shell: pwsh
