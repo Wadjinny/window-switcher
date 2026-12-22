@@ -18,7 +18,7 @@ Cards are grouped by **AppUserModelID (AUMID)** whenever a window exposes one, a
 
 - Packaged/UWP apps and Start-menu apps are grouped by their AUMID.
 - Browser PWAs (for example a Chrome "install app" shortcut) have their own AUMID, so each PWA appears as its own card instead of being merged into Chrome.
-- Regular Chrome windows share Chrome's identity and group together.
+- Regular Chrome windows from the same installation share one Win+Tab card across profiles. Alt+Backtick lists all their windows, including snapped windows.
 - Classic Win32 programs without an AUMID group by full executable path (so two copies of the same app installed in different folders are separate cards).
 
 This mirrors how the Windows taskbar groups windows and is why elevated, packaged, and PWA windows can be switched without touching their window styles.

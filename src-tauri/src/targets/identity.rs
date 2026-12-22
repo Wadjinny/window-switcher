@@ -18,18 +18,26 @@ use windows::{
 
 use super::Target;
 
-/// Identity used to group windows into one switcher card. Packaged apps and
-/// browser PWAs expose an AppUserModelID, which is what the taskbar groups by;
-/// everything else groups by executable path.
+/// Use the same identity for enumerated cards and the foreground window.
 pub(crate) fn target_key(target: &Target) -> String {
-    match &target.app_id {
-        Some(id) => format!("aumid:{id}"),
-        None => format!("path:{}", path_key(&target.process_path)),
-    }
+    app_key(&target.process_path, target.app_id.as_deref())
 }
 
 pub(crate) fn window_key(hwnd: HWND, path: &Path) -> String {
-    match app_user_model_id(hwnd) {
+    app_key(path, app_user_model_id(hwnd).as_deref())
+}
+
+fn app_key(path: &Path, app_id: Option<&str>) -> String {
+    // Chrome gives browser profiles distinct taskbar IDs. Group them by
+    // executable, including windows without an ID. Installed web apps have
+    // separate IDs (Chrome._crx_...) that must keep their own cards.
+    let chrome = path
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("chrome.exe"));
+    match app_id {
+        Some(id) if chrome && (id == "Chrome" || id.starts_with("Chrome.UserData.")) => {
+            format!("path:{}", path_key(path))
+        }
         Some(id) => format!("aumid:{id}"),
         None => format!("path:{}", path_key(path)),
     }

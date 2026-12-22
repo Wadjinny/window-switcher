@@ -10,11 +10,17 @@ use super::{
     Target,
 };
 
+fn ordered_windows(active: HWND) -> Vec<Target> {
+    let mut windows = eligible_windows();
+    super::snap::restore_order(&mut windows, active);
+    windows
+}
+
 pub(crate) fn windows_for_current_app(active: HWND) -> Vec<Target> {
     let Some(path) = process_path_for_window(active) else {
         return Vec::new();
     };
-    windows_of_app(eligible_windows(), &window_key(active, &path))
+    windows_of_app(ordered_windows(active), &window_key(active, &path))
 }
 
 /// The windows whose app identity is `key`, in their original order.
@@ -28,7 +34,7 @@ fn windows_of_app(windows: Vec<Target>, key: &str) -> Vec<Target> {
 pub(crate) fn application_targets(active: HWND) -> Vec<Target> {
     let active_path = process_path_for_window(active);
     let active_key = active_path.as_ref().map(|path| window_key(active, path));
-    group_by_app(eligible_windows(), active, active_key.as_deref())
+    group_by_app(ordered_windows(active), active, active_key.as_deref())
 }
 
 /// One card per app for windows in z-order: the app's frontmost window (or
@@ -117,6 +123,28 @@ mod tests {
             target_key(&window(4, "browser.exe", Some("Pwa.Mail"))),
             "aumid:Pwa.Mail"
         );
+    }
+
+    #[test]
+    fn chrome_profiles_share_a_card_and_window_list_but_web_apps_stay_separate() {
+        let windows = vec![
+            window(1, "chrome.exe", Some("Chrome.UserData.Profile5")),
+            window(2, "chrome.exe", Some("Chrome")),
+            window(3, "chrome.exe", Some("Chrome")),
+            window(4, "chrome.exe", Some("Chrome._crx_mail")),
+            window(5, "CHROME.EXE", None),
+        ];
+        let browser = target_key(&windows[0]);
+        let web_app = target_key(&windows[3]);
+        assert_eq!(
+            cards(&group_by_app(windows.clone(), hwnd(1), Some(&browser))),
+            vec![(1, 4), (4, 1)]
+        );
+        assert_eq!(
+            cards(&windows_of_app(windows.clone(), &browser)),
+            vec![(1, 1), (2, 1), (3, 1), (5, 1)]
+        );
+        assert_eq!(cards(&windows_of_app(windows, &web_app)), vec![(4, 1)]);
     }
 
     #[test]

@@ -39,6 +39,9 @@ pub(crate) fn activate_window(hwnd: HWND) -> bool {
         if activated && IsIconic(hwnd).as_bool() {
             restore(hwnd);
         }
+        if activated {
+            super::snap::raise_companion(hwnd);
+        }
         activated
     }
 }

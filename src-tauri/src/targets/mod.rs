@@ -6,6 +6,7 @@ pub(crate) mod enumerate;
 pub(crate) mod grouping;
 pub(crate) mod identity;
 pub(crate) mod shell;
+mod snap;
 
 use std::path::PathBuf;
 
