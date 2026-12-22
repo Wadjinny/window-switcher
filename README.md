@@ -75,7 +75,7 @@ It installs for every user of the PC, so Windows asks for administrator rights. 
 
 Notes:
 
-- The installer is **unsigned**, so Windows SmartScreen may warn ("Windows protected your PC" → *More info* → *Run anyway*).
+- The installer has no Windows code-signing certificate, so Windows SmartScreen may warn ("Windows protected your PC" → *More info* → *Run anyway*).
 - The app needs the **WebView2 runtime**, present by default on Windows 11. The installer downloads it if it is missing.
 
 ### Coming from the portable exe (0.5.0 and earlier)
@@ -100,12 +100,14 @@ The installer is written to `src-tauri\target\release\bundle\nsis\`. For just th
 - **CI** (`.github/workflows/ci.yml`) runs on every push and pull request: type check, Vitest, `cargo clippy` and `cargo test` on Windows.
 - **Release** (`.github/workflows/release.yml`) runs when a `v*` tag is pushed, or manually from the Actions tab. It runs the tests, builds the installer and publishes a GitHub release with it, its signature and its SHA-256.
 
-To cut a release:
+To cut a release, raise the version in `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock` and `src-tauri/tauri.conf.json`, commit, push `master`, and once CI passes push the matching tag:
 
 ```powershell
-git tag v0.1.0
-git push origin v0.1.0
+git tag v<version>
+git push origin v<version>
 ```
+
+The workflow refuses a tag that does not match `tauri.conf.json`. Installed copies then offer the new version at their next check.
 
 ## Configuration
 

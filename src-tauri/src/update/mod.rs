@@ -77,7 +77,7 @@ fn current_version() -> Version {
     parse_version(env!("CARGO_PKG_VERSION")).unwrap_or_default()
 }
 
-/// The parts of a GitHub release this app uses.
+/// The parts of a release this app uses.
 #[derive(Clone, Debug, PartialEq)]
 struct Release {
     version: Version,

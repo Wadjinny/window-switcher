@@ -32,7 +32,7 @@ pub(crate) struct AppConfig {
     /// Restart elevated (through the UAC prompt) when started without
     /// administrator rights; see `elevation.rs`.
     pub(crate) run_as_admin: bool,
-    /// Check GitHub for a new release at startup and every 6 hours.
+    /// Check the update server for a new release at startup and every 6 hours.
     pub(crate) check_for_updates: bool,
 }
 

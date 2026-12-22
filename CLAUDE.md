@@ -54,6 +54,6 @@ Windows above the page (`thumbnails.rs`), so HTML cannot cover them; icons on to
 
 **Start with Windows** is not in `config.json`: `startup.rs` reads and writes either a registry entry or, with Run as administrator, a scheduled task. Never both.
 
-**Updates** (`update/`) come from the update server, not directly from GitHub, although some comments still say GitHub. They need
+**Updates** (`update/`) come from the update server (release-gate), not directly from GitHub. They need
 `WINDOW_SWITCHER_UPDATE_KEY` at build time. The installer's name in the release workflow and in `parse_release` must match, and the
 public key in `signature.rs` must match the signing secret, or installed copies refuse every update.

@@ -265,7 +265,7 @@ pub(crate) fn get_update_status() -> update::UpdatePayload {
     update::payload()
 }
 
-/// Checks GitHub now and returns the result. Async: it blocks on the network.
+/// Checks the update server now and returns the result. Async: it blocks on the network.
 #[tauri::command]
 pub(crate) async fn check_for_updates(app: AppHandle) -> update::UpdatePayload {
     update::check(&app, true);
