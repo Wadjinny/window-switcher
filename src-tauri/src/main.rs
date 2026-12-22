@@ -244,3 +244,40 @@ pub(crate) fn lock_unpoisoned<T>(mutex: &'static Mutex<T>) -> MutexGuard<'static
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
+
+#[cfg(test)]
+mod tests {
+    /// Tauri refuses, only once the app runs, a command that `build.rs` does
+    /// not declare or that the page calling it has no capability for.
+    #[test]
+    fn every_command_a_page_calls_is_allowed() {
+        let build = include_str!("../build.rs");
+        for (page, capability) in [
+            (
+                include_str!("../../src/main.ts"),
+                include_str!("../capabilities/overlay.json"),
+            ),
+            (
+                include_str!("../../src/settings.ts"),
+                include_str!("../capabilities/settings.json"),
+            ),
+        ] {
+            let commands: Vec<&str> = page
+                .split("invoke")
+                .skip(1)
+                .filter_map(|call| {
+                    call.strip_prefix("<unknown>")
+                        .unwrap_or(call)
+                        .strip_prefix("(\"")
+                })
+                .filter_map(|call| call.split('"').next())
+                .collect();
+            assert!(commands.len() > 3, "found only {commands:?}");
+            for command in commands {
+                let permission = format!("\"allow-{}\"", command.replace('_', "-"));
+                assert!(build.contains(&format!("\"{command}\"")), "{command}");
+                assert!(capability.contains(&permission), "{command}");
+            }
+        }
+    }
+}

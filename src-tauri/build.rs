@@ -13,6 +13,10 @@ const COMMANDS: &[&str] = &[
     "set_setting",
     "reset_hotkeys",
     "set_hotkey_recording",
+    "get_update_status",
+    "check_for_updates",
+    "install_update",
+    "open_release_page",
 ];
 
 /// The update server's key goes into the program (see `src/update/mod.rs`):
