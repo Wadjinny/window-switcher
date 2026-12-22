@@ -11,9 +11,10 @@ use windows::{
         Networking::WinHttp::{
             WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
             WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
-            WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
-            INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
-            WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+            WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
+            INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DISABLE_FEATURE,
+            WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
         },
         Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE},
     },
@@ -58,9 +59,27 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 
-/// GETs `url` and returns its body; any status but 200 is an error.
-/// Redirects (GitHub's downloads go through one) are followed.
-pub(crate) fn get(url: &str, accept: Option<&str>) -> Result<Vec<u8>, String> {
+/// GETs `url` with `key` as its bearer token and returns the body. The update
+/// server redirects downloads to GitHub's storage: that address is fetched
+/// without the key, which is for the update server only.
+pub(crate) fn get(url: &str, key: &str) -> Result<Vec<u8>, String> {
+    match request(url, Some(key))? {
+        Answer::Body(body) => Ok(body),
+        Answer::Redirect(to) => match request(&to, None)? {
+            Answer::Body(body) => Ok(body),
+            Answer::Redirect(_) => Err("the server redirected more than once".into()),
+        },
+    }
+}
+
+enum Answer {
+    Body(Vec<u8>),
+    Redirect(String),
+}
+
+/// One GET, redirects not followed: WinHTTP would send the key along. Any
+/// other status than 200 is an error.
+fn request(url: &str, key: Option<&str>) -> Result<Answer, String> {
     let (host, path) = split_url(url).ok_or_else(|| format!("not an https URL: {url}"))?;
     let agent = wide(concat!("WindowSwitcher/", env!("CARGO_PKG_VERSION")));
     let host = wide(host);
@@ -91,8 +110,17 @@ pub(crate) fn get(url: &str, accept: Option<&str>) -> Result<Vec<u8>, String> {
             ptr::null(),
             WINHTTP_FLAG_SECURE,
         ))?;
-        let headers: Option<Vec<u16>> =
-            accept.map(|accept| format!("Accept: {accept}\r\n").encode_utf16().collect());
+        WinHttpSetOption(
+            Some(request.0),
+            WINHTTP_OPTION_DISABLE_FEATURE,
+            Some(&WINHTTP_DISABLE_REDIRECTS.to_ne_bytes()),
+        )
+        .map_err(|error| error.message())?;
+        let headers: Option<Vec<u16>> = key.map(|key| {
+            format!("Authorization: Bearer {key}\r\n")
+                .encode_utf16()
+                .collect()
+        });
         WinHttpSendRequest(request.0, headers.as_deref(), None, 0, 0, 0)
             .map_err(|error| error.message())?;
         WinHttpReceiveResponse(request.0, ptr::null_mut()).map_err(|error| error.message())?;
@@ -108,8 +136,21 @@ pub(crate) fn get(url: &str, accept: Option<&str>) -> Result<Vec<u8>, String> {
             ptr::null_mut(),
         )
         .map_err(|error| error.message())?;
-        if status != 200 {
-            return Err(format!("the server answered HTTP {status}"));
+        match status {
+            200 => {}
+            301 | 302 | 303 | 307 | 308 => {
+                return location(&request)
+                    .map(Answer::Redirect)
+                    .ok_or_else(|| "the server redirected to nowhere".into());
+            }
+            401 => {
+                return Err("the update server no longer accepts this version; \
+                     install the newest one by hand"
+                    .into())
+            }
+            404 => return Err("the update server has no release".into()),
+            429 => return Err("too many checks; try again in a minute".into()),
+            _ => return Err(format!("the server answered HTTP {status}")),
         }
 
         let mut body = Vec::new();
@@ -138,8 +179,28 @@ pub(crate) fn get(url: &str, accept: Option<&str>) -> Result<Vec<u8>, String> {
                 break;
             }
         }
-        Ok(body)
+        Ok(Answer::Body(body))
     }
+}
+
+/// The `Location` header of a redirect.
+fn location(request: &Handle) -> Option<String> {
+    let mut buffer = vec![0u16; 8192];
+    let mut size = (buffer.len() * 2) as u32;
+    // SAFETY: `size` is the buffer's length in bytes; WinHTTP sets it to the
+    // length written, without the terminator.
+    unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_LOCATION,
+            PCWSTR::null(),
+            Some(buffer.as_mut_ptr().cast()),
+            &mut size,
+            ptr::null_mut(),
+        )
+    }
+    .ok()?;
+    String::from_utf16(buffer.get(..size as usize / 2)?).ok()
 }
 
 /// The SHA-256 digest of `data`.

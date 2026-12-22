@@ -1,4 +1,5 @@
-//! Updates from GitHub Releases.
+//! Updates from release-gate (`updates.navu.uk`), which hands out this
+//! repository's GitHub releases to copies built with its key.
 //!
 //! Checks the latest release shortly after startup and every 6 hours (unless
 //! turned off in Settings), or when asked. A newer one is announced once per
@@ -7,8 +8,8 @@
 //!
 //! The app is installed for the whole PC, in Program Files, which only an
 //! administrator may change. So installing downloads the release's installer
-//! and its `.sha256` (both published by the release workflow), checks the
-//! digest, starts the installer elevated (through the UAC prompt, unless the
+//! (published by the release workflow), checks the digest the server gave for
+//! it, starts the installer elevated (through the UAC prompt, unless the
 //! app is elevated already) and exits. The installer replaces the files in
 //! the same folder and starts the new version, not elevated.
 
@@ -44,9 +45,12 @@ use crate::{
     tray::refresh_tray_menu,
 };
 
-const LATEST_RELEASE_URL: &str =
-    "https://api.github.com/repos/Wadjinny/window-switcher/releases/latest";
-/// Release pages must be on the project's own repository.
+/// Everything the update server has for this app, and nothing else.
+const SERVER_PREFIX: &str = "https://updates.navu.uk/v1/apps/window-switcher/";
+/// The app's key for the update server, set when building (see `build.rs`).
+/// It only allows reading releases. Without it there are no updates.
+const UPDATE_KEY: Option<&str> = option_env!("WINDOW_SWITCHER_UPDATE_KEY");
+/// The releases on the project's own repository, for the user to read.
 const RELEASES_PAGE_PREFIX: &str = "https://github.com/Wadjinny/window-switcher/releases/";
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(20);
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
@@ -80,45 +84,49 @@ struct Release {
     name: String,
     page: String,
     setup_url: String,
-    sha256_url: String,
+    sha256: [u8; 32],
 }
 
-/// Reads the GitHub API's release JSON. The release must carry the assets
-/// the release workflow publishes: `Window-Switcher-<tag>-x64-setup.exe` and
-/// its `.sha256`.
+/// Downloads from the update server.
+fn fetch(url: &str) -> Result<Vec<u8>, String> {
+    let key = UPDATE_KEY
+        .filter(|key| !key.is_empty())
+        .ok_or("this copy was built without an update key")?;
+    http::get(url, key)
+}
+
+/// Reads the update server's answer. The release must carry the installer
+/// the release workflow publishes, `Window-Switcher-<tag>-x64-setup.exe`,
+/// with its digest.
 fn parse_release(json: &serde_json::Value) -> Result<Release, String> {
-    let tag = json["tag_name"].as_str().ok_or("the release has no tag")?;
+    let tag = json["tag"].as_str().ok_or("the release has no tag")?;
     let version = parse_version(tag).ok_or_else(|| format!("unexpected release tag {tag:?}"))?;
-    let page = json["html_url"]
-        .as_str()
-        .filter(|page| page.starts_with(RELEASES_PAGE_PREFIX))
-        .unwrap_or("https://github.com/Wadjinny/window-switcher/releases/latest")
-        .to_string();
     let setup_name = format!("Window-Switcher-{tag}-x64-setup.exe");
-    let sha256_name = format!("{setup_name}.sha256");
-    let asset = |name: &str| {
-        json["assets"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|asset| asset["name"].as_str() == Some(name))
-            .and_then(|asset| asset["browser_download_url"].as_str())
-            .filter(|url| http::split_url(url).is_some())
-            .map(str::to_string)
-            .ok_or_else(|| format!("release {tag} has no {name}"))
-    };
+    let setup = json["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|file| file["name"].as_str() == Some(&setup_name))
+        .ok_or_else(|| format!("release {tag} has no {setup_name}"))?;
     Ok(Release {
         version,
         name: format!("{}.{}.{}", version.0, version.1, version.2),
-        page,
-        setup_url: asset(&setup_name)?,
-        sha256_url: asset(&sha256_name)?,
+        page: format!("{RELEASES_PAGE_PREFIX}tag/{tag}"),
+        // The key is sent there, so it must be the update server.
+        setup_url: setup["url"]
+            .as_str()
+            .filter(|url| url.starts_with(SERVER_PREFIX))
+            .ok_or("the update server gave an unexpected address")?
+            .to_string(),
+        sha256: setup["sha256"]
+            .as_str()
+            .and_then(parse_sha256)
+            .ok_or_else(|| format!("release {tag} has no checksum"))?,
     })
 }
 
-/// The digest from a `.sha256` file: `<64 hex digits>  <file name>`.
-fn parse_sha256_file(text: &str) -> Option<[u8; 32]> {
-    let hex = text.split_whitespace().next()?;
+/// A digest written as 64 hex digits.
+fn parse_sha256(hex: &str) -> Option<[u8; 32]> {
     if hex.len() != 64 {
         return None;
     }
@@ -240,7 +248,7 @@ pub(crate) fn start(app: &AppHandle) {
     }
 }
 
-/// Asks GitHub for the latest release. A newer one is announced with a
+/// Asks the update server for the latest release. A newer one is announced with a
 /// notification the first time it is seen, unless `manual` (the user is
 /// looking at the result already). Blocking: call it off the main thread.
 pub(crate) fn check(app: &AppHandle, manual: bool) {
@@ -252,7 +260,7 @@ pub(crate) fn check(app: &AppHandle, manual: bool) {
     }
     let previous = STATE.lock().map(|state| state.status.clone()).ok();
     set_status(app, Status::Checking);
-    let latest = http::get(LATEST_RELEASE_URL, Some("application/vnd.github+json"))
+    let latest = fetch(&format!("{SERVER_PREFIX}latest"))
         .and_then(|body| serde_json::from_slice(&body).map_err(|error| error.to_string()))
         .and_then(|json: serde_json::Value| parse_release(&json));
     match latest {
@@ -351,16 +359,12 @@ fn install(app: &AppHandle, reopen_settings: bool) -> Result<(), String> {
         },
     );
     log::info!("downloading {}", release.setup_url);
-    let expected = http::get(&release.sha256_url, None)
-        .ok()
-        .and_then(|body| parse_sha256_file(&String::from_utf8_lossy(&body)))
-        .ok_or("the release's checksum could not be read")?;
-    let setup = http::get(&release.setup_url, None)?;
+    let setup = fetch(&release.setup_url)?;
     let path = installer_path();
     fs::write(&path, &setup)
         .map_err(|error| format!("unable to save {}: {error}", path.display()))?;
     // Held until this process exits, so what was checked is what runs.
-    let _verified = open_verified(&path, expected)?;
+    let _verified = open_verified(&path, release.sha256)?;
 
     run_elevated(
         &path,
@@ -466,53 +470,64 @@ mod tests {
         assert_ne!(current_version(), (0, 0, 0));
     }
 
-    fn release_json(tag: &str, assets: &[&str]) -> serde_json::Value {
+    const HEX: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    fn release_json(tag: &str, name: &str, url: &str, sha256: Option<&str>) -> serde_json::Value {
         json!({
-            "tag_name": tag,
-            "html_url": format!("{RELEASES_PAGE_PREFIX}tag/{tag}"),
-            "assets": assets.iter().map(|name| json!({
-                "name": name,
-                "browser_download_url": format!("https://github.com/dl/{name}"),
-            })).collect::<Vec<_>>(),
+            "app": "window-switcher",
+            "tag": tag,
+            "files": [{ "name": name, "size": 3, "sha256": sha256, "url": url }],
         })
     }
 
     #[test]
     fn a_release_needs_its_installer_and_checksum() {
-        let release = parse_release(&release_json(
-            "v0.4.0",
-            &[
-                "Window-Switcher-v0.4.0-x64-setup.exe",
-                "Window-Switcher-v0.4.0-x64-setup.exe.sha256",
-            ],
-        ))
-        .unwrap();
-        assert_eq!(release.version, (0, 4, 0));
-        assert_eq!(release.name, "0.4.0");
-        assert_eq!(
-            release.setup_url,
-            "https://github.com/dl/Window-Switcher-v0.4.0-x64-setup.exe"
-        );
-        assert!(release.sha256_url.ends_with(".exe.sha256"));
-        assert!(release.page.ends_with("/tag/v0.4.0"));
+        let name = "Window-Switcher-v0.7.0-x64-setup.exe";
+        let url = format!("{SERVER_PREFIX}releases/v0.7.0/files/{name}");
+        let release = parse_release(&release_json("v0.7.0", name, &url, Some(HEX))).unwrap();
+        assert_eq!(release.version, (0, 7, 0));
+        assert_eq!(release.name, "0.7.0");
+        assert_eq!(release.setup_url, url);
+        assert_eq!(release.sha256, http::sha256(b"abc").unwrap());
+        assert!(release.page.ends_with("/tag/v0.7.0"));
 
-        assert!(parse_release(&release_json(
-            "v0.4.0",
-            &["Window-Switcher-v0.4.0-x64-setup.exe"]
-        ))
-        .is_err());
-        assert!(parse_release(&release_json("nightly", &[])).is_err());
+        assert!(parse_release(&release_json("v0.7.0", name, &url, None)).is_err());
+        assert!(parse_release(&release_json("v0.7.0", "other.exe", &url, Some(HEX))).is_err());
+        assert!(parse_release(&release_json("nightly", name, &url, Some(HEX))).is_err());
     }
 
     #[test]
-    fn checksum_files_parse() {
-        let hex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        let digest =
-            parse_sha256_file(&format!("{hex}  Window-Switcher-v0.4.0-x64-setup.exe\r\n")).unwrap();
-        assert_eq!(digest, http::sha256(b"abc").unwrap());
-        assert_eq!(parse_sha256_file("abc  file"), None);
-        assert_eq!(parse_sha256_file(""), None);
-        assert_eq!(parse_sha256_file(&format!("{}zz  f", &hex[..62])), None);
+    fn the_key_is_only_sent_to_the_update_server() {
+        let name = "Window-Switcher-v0.7.0-x64-setup.exe";
+        for url in [
+            "https://example.com/setup.exe",
+            "https://updates.navu.uk.example.com/v1/apps/window-switcher/x",
+            "http://updates.navu.uk/v1/apps/window-switcher/x",
+        ] {
+            assert!(parse_release(&release_json("v0.7.0", name, url, Some(HEX))).is_err());
+        }
+    }
+
+    #[test]
+    fn checksums_parse() {
+        assert_eq!(parse_sha256(HEX), Some(http::sha256(b"abc").unwrap()));
+        assert_eq!(parse_sha256("abc"), None);
+        assert_eq!(parse_sha256(""), None);
+        assert_eq!(parse_sha256(&format!("{}zz", &HEX[..62])), None);
+    }
+
+    /// `cargo test -- --ignored the_update_server` with the key set.
+    #[test]
+    #[ignore = "needs the network and the update key"]
+    fn the_update_server_hands_out_files() {
+        let latest = fetch(&format!("{SERVER_PREFIX}latest")).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&latest).unwrap();
+        for file in json["files"].as_array().unwrap() {
+            let body = fetch(file["url"].as_str().unwrap()).unwrap();
+            let expected = parse_sha256(file["sha256"].as_str().unwrap()).unwrap();
+            assert_eq!(http::sha256(&body).unwrap(), expected);
+        }
+        assert!(http::get(&format!("{SERVER_PREFIX}latest"), "rg_wrong").is_err());
     }
 
     #[test]
