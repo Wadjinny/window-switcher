@@ -31,6 +31,12 @@ jobs:
         with:
           workspaces: src-tauri
 
+      - name: Check that the tag matches the app's version
+        shell: pwsh
+        run: |
+          $version = (Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          if ($env:TAG -ne "v$version") { throw "tag $env:TAG, but the app is $version" }
+
       - run: npm ci
       - run: npm test
 
@@ -57,6 +63,23 @@ jobs:
           Copy-Item $built[0].FullName $setup
           $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
           "$hash  $(Split-Path $setup -Leaf)" | Out-File -Encoding ascii "$setup.sha256"
+
+      - name: Sign the installer
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.UPDATE_SIGNING_PASSWORD }}
+        run: |
+          npx tauri signer sign --app-version $env:TAG.TrimStart("v") "dist-release/Window-Switcher-$env:TAG-x64-setup.exe" | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "signing failed" }
+
+      - name: Check the signature the way the app does
+        working-directory: src-tauri
+        shell: pwsh
+        run: |
+          $env:SIGNED_INSTALLER = Resolve-Path "../dist-release/Window-Switcher-$env:TAG-x64-setup.exe"
+          cargo test -- --ignored --exact update::signature::tests::the_installer_to_publish_is_signed
+          if ($LASTEXITCODE -ne 0) { throw "installed copies would refuse this installer" }
 
       - name: Create GitHub release
         shell: pwsh

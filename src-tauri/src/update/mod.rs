@@ -9,11 +9,12 @@
 //! The app is installed for the whole PC, in Program Files, which only an
 //! administrator may change. So installing downloads the release's installer
 //! (published by the release workflow), checks the digest the server gave for
-//! it, starts the installer elevated (through the UAC prompt, unless the
+//! it and the project's signature (see `signature.rs`), starts the installer elevated (through the UAC prompt, unless the
 //! app is elevated already) and exits. The installer replaces the files in
 //! the same folder and starts the new version, not elevated.
 
 mod http;
+mod signature;
 mod toast;
 
 use std::{
@@ -84,6 +85,7 @@ struct Release {
     name: String,
     page: String,
     setup_url: String,
+    signature_url: String,
     sha256: [u8; 32],
 }
 
@@ -97,27 +99,34 @@ fn fetch(url: &str) -> Result<Vec<u8>, String> {
 
 /// Reads the update server's answer. The release must carry the installer
 /// the release workflow publishes, `Window-Switcher-<tag>-x64-setup.exe`,
-/// with its digest.
+/// with its digest and its `.sig`.
 fn parse_release(json: &serde_json::Value) -> Result<Release, String> {
     let tag = json["tag"].as_str().ok_or("the release has no tag")?;
     let version = parse_version(tag).ok_or_else(|| format!("unexpected release tag {tag:?}"))?;
     let setup_name = format!("Window-Switcher-{tag}-x64-setup.exe");
-    let setup = json["files"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|file| file["name"].as_str() == Some(&setup_name))
-        .ok_or_else(|| format!("release {tag} has no {setup_name}"))?;
+    let file = |name: &str| {
+        json["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|file| file["name"].as_str() == Some(name))
+            .ok_or_else(|| format!("release {tag} has no {name}"))
+    };
+    // The key is sent there, so it must be the update server.
+    let url = |file: &serde_json::Value| {
+        file["url"]
+            .as_str()
+            .filter(|url| url.starts_with(SERVER_PREFIX))
+            .map(str::to_string)
+            .ok_or("the update server gave an unexpected address")
+    };
+    let setup = file(&setup_name)?;
     Ok(Release {
         version,
         name: format!("{}.{}.{}", version.0, version.1, version.2),
         page: format!("{RELEASES_PAGE_PREFIX}tag/{tag}"),
-        // The key is sent there, so it must be the update server.
-        setup_url: setup["url"]
-            .as_str()
-            .filter(|url| url.starts_with(SERVER_PREFIX))
-            .ok_or("the update server gave an unexpected address")?
-            .to_string(),
+        setup_url: url(setup)?,
+        signature_url: url(file(&format!("{setup_name}.sig"))?)?,
         sha256: setup["sha256"]
             .as_str()
             .and_then(parse_sha256)
@@ -360,6 +369,10 @@ fn install(app: &AppHandle, reopen_settings: bool) -> Result<(), String> {
     );
     log::info!("downloading {}", release.setup_url);
     let setup = fetch(&release.setup_url)?;
+    if http::sha256(&setup)? != release.sha256 {
+        return Err("the download does not match the release's checksum".into());
+    }
+    signature::verify(&setup, &fetch(&release.signature_url)?, &release.name)?;
     let path = installer_path();
     fs::write(&path, &setup)
         .map_err(|error| format!("unable to save {}: {error}", path.display()))?;
@@ -398,7 +411,7 @@ fn open_verified(path: &Path, expected: [u8; 32]) -> Result<File, String> {
     let (file, contents) =
         read().map_err(|error| format!("unable to read {}: {error}", path.display()))?;
     if http::sha256(&contents)? != expected {
-        return Err("the download does not match the release's checksum".into());
+        return Err("the downloaded installer was changed".into());
     }
     Ok(file)
 }
@@ -476,7 +489,10 @@ mod tests {
         json!({
             "app": "window-switcher",
             "tag": tag,
-            "files": [{ "name": name, "size": 3, "sha256": sha256, "url": url }],
+            "files": [
+                { "name": name, "size": 3, "sha256": sha256, "url": url },
+                { "name": format!("{name}.sig"), "size": 3, "url": format!("{url}.sig") },
+            ],
         })
     }
 
@@ -488,12 +504,16 @@ mod tests {
         assert_eq!(release.version, (0, 7, 0));
         assert_eq!(release.name, "0.7.0");
         assert_eq!(release.setup_url, url);
+        assert_eq!(release.signature_url, format!("{url}.sig"));
         assert_eq!(release.sha256, http::sha256(b"abc").unwrap());
         assert!(release.page.ends_with("/tag/v0.7.0"));
 
         assert!(parse_release(&release_json("v0.7.0", name, &url, None)).is_err());
         assert!(parse_release(&release_json("v0.7.0", "other.exe", &url, Some(HEX))).is_err());
         assert!(parse_release(&release_json("nightly", name, &url, Some(HEX))).is_err());
+        let mut unsigned = release_json("v0.7.0", name, &url, Some(HEX));
+        unsigned["files"].as_array_mut().unwrap().pop();
+        assert!(parse_release(&unsigned).is_err());
     }
 
     #[test]

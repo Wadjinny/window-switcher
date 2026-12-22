@@ -69,7 +69,7 @@ Download `Window-Switcher-<version>-x64-setup.exe` from the latest [GitHub relea
 
 It installs for every user of the PC, so Windows asks for administrator rights. Window Switcher goes to `C:\Program Files\Window Switcher` (you can pick another folder), with a Start menu entry and an optional desktop shortcut. A running copy is closed first. Settings are kept per user (see [Configuration](#configuration)).
 
-- **Update**: from the notification, the tray menu or Settings. The app asks `updates.navu.uk` (the `release-gate` project) for the latest release, downloads the new installer through it, checks its SHA-256 and runs it; Windows asks for administrator rights, then the new version starts by itself.
+- **Update**: from the notification, the tray menu or Settings. The app asks `updates.navu.uk` (the `release-gate` project) for the latest release, downloads the new installer through it, checks its SHA-256 and the project's signature, and runs it; Windows asks for administrator rights, then the new version starts by itself.
 - **Uninstall**: from Windows' **Settings > Apps > Installed apps**. This also removes the **Start with Windows** entry of the user who uninstalls; `%APPDATA%\Window Switcher` is left in place.
 - **Unattended**: `/S` installs silently and `/P` shows only a progress bar; add `/R` to start the app afterwards.
 
@@ -91,12 +91,14 @@ npm run install:local   # runs the installer just built
 
 Checking for updates needs the app's release-gate key at build time, in `WINDOW_SWITCHER_UPDATE_KEY`: an environment variable, or a line in a git-ignored `.env`. The release workflow takes it from the repository secret of that name. Without it the app works but cannot update itself. The key ends up inside the program, so it must only be able to read this app's releases. If you revoke it, installed copies need the next version installed by hand.
 
+The release workflow signs the installer with the `UPDATE_SIGNING_KEY` and `UPDATE_SIGNING_PASSWORD` repository secrets, and the app only installs updates signed with that key (`src-tauri/src/update/signature.rs`). If the key is lost, installed copies refuse every later update and need a new version installed by hand.
+
 The installer is written to `src-tauri\target\release\bundle\nsis\`. For just the executable, run `npm run tauri build -- --no-bundle`.
 
 ## CI and releases
 
 - **CI** (`.github/workflows/ci.yml`) runs on every push and pull request: type check, Vitest, `cargo clippy` and `cargo test` on Windows.
-- **Release** (`.github/workflows/release.yml`) runs when a `v*` tag is pushed, or manually from the Actions tab. It runs the tests, builds the installer and publishes a GitHub release with it and its SHA-256.
+- **Release** (`.github/workflows/release.yml`) runs when a `v*` tag is pushed, or manually from the Actions tab. It runs the tests, builds the installer and publishes a GitHub release with it, its signature and its SHA-256.
 
 To cut a release:
 
